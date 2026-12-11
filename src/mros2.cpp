@@ -25,11 +25,16 @@ namespace mros2
   static_assert(MROS2_FRAGMENT_BUFFER_SIZE >= 8 &&
                     MROS2_FRAGMENT_BUFFER_SIZE <= 1400,
                 "fragment buffer must fit the RTPS UDP MTU budget");
+  // The serialized sample is padded to a multiple of 4 bytes in place.
+  static_assert(MROS2_FRAGMENT_BUFFER_SIZE % 4 == 0,
+                "fragment buffer size must be a multiple of 4");
 
   rtps::Domain *domain_ptr = NULL;
   rtps::Participant *part_ptr = NULL;
-  rtps::Writer *pub_ptr = NULL;
-  rtps::Reader *sub_ptr = NULL;
+  // Cleared by shutdown() while other tasks may read them: read each one
+  // once into a local before using it.
+  std::atomic<rtps::Writer *> pub_ptr{nullptr};
+  std::atomic<rtps::Reader *> sub_ptr{nullptr};
 
   struct SubscribeDataType
   {
@@ -180,17 +185,16 @@ namespace mros2
     MROS2_DEBUG("[MROS2LIB] shutdown() called");
 
     // 1. Reset endpoint pointers so no new publishes/subscribes happen
-    pub_ptr = NULL;
-    sub_ptr = NULL;
+    pub_ptr = nullptr;
+    sub_ptr = nullptr;
 
     // 2. Reset match state
     subMatched = false;
     pubMatched = false;
 
-    // We do not call domain_ptr->stop() because it terminates
-    // FreeRTOS background threads which causes an abort.
-    // On ESP32, the system is typically rebooted rather than cleanly shut down.
-    // Background threads will be cleaned up on reboot.
+    // The Domain and its tasks keep running: shutdown() only detaches this
+    // node from its endpoints, which are not destroyed. A board is usually
+    // restarted rather than shut down.
 
     part_ptr = NULL;
     completeNodeInit = false;
@@ -473,6 +477,7 @@ namespace mros2
   template <class T>
   Subscriber Node::create_subscription(const std::string& topic_name, const QoSProfile& qos, void (*fp)(T *))
   {
+    // No history capacity to check: a Reader keeps no history of its own.
     if (!QoSPolicy::validate(qos))
     {
       MROS2_ERROR("[MROS2LIB] invalid subscriber QoS for %s: %s",
@@ -490,7 +495,6 @@ namespace mros2
       MROS2_ERROR("[MROS2LIB] subscriber callback is null");
       handle_fatal_error(ErrorCode::READER_CREATION_FAILED,
                          ("create_subscription:" + topic_name).c_str());
-      return sub;
     }
 
     const size_t callback_slot = subscriber_callback_slot_count.fetch_add(
@@ -499,7 +503,6 @@ namespace mros2
       MROS2_ERROR("[MROS2LIB] subscriber callback slots exhausted");
       handle_fatal_error(ErrorCode::READER_CREATION_FAILED,
                          ("create_subscription:" + topic_name).c_str());
-      return sub;
     }
 
     // Install the callback before Participant admission. A retained remote
@@ -538,7 +541,6 @@ namespace mros2
       MROS2_ERROR("[MROS2LIB] ERROR: failed to create reader in create_subscription()");
       handle_fatal_error(ErrorCode::READER_CREATION_FAILED,
                         ("create_subscription:" + topic_name).c_str());
-      return sub;
     }
 
     sub.reader_ = reader;
@@ -716,198 +718,261 @@ namespace mros2
 
   bool publisher_matched()
   {
+    rtps::Writer *const writer = pub_ptr;
     return subMatched ||
-           (pub_ptr != nullptr && pub_ptr->getNumMatchedReader() > 0);
+           (writer != nullptr && writer->getNumMatchedReader() > 0);
   }
 
   bool publisher_has_matched_reader()
   {
-    return pub_ptr != nullptr && pub_ptr->getNumMatchedReader() > 0;
+    rtps::Writer *const writer = pub_ptr;
+    return writer != nullptr && writer->getNumMatchedReader() > 0;
   }
 
   uint32_t publisher_matched_reader_count()
   {
-    return pub_ptr != nullptr ? pub_ptr->getNumMatchedReader() : 0;
+    rtps::Writer *const writer = pub_ptr;
+    return writer != nullptr ? writer->getNumMatchedReader() : 0;
   }
 
   bool subscriber_matched()
   {
+    rtps::Reader *const reader = sub_ptr;
     return pubMatched ||
-           (sub_ptr != nullptr && sub_ptr->getNumMatchedWriters() > 0);
+           (reader != nullptr && reader->getNumMatchedWriters() > 0);
   }
 
   bool subscriber_writer_alive()
   {
-    return sub_ptr == nullptr ? false : sub_ptr->isWriterAlive();
+    rtps::Reader *const reader = sub_ptr;
+    return reader == nullptr ? false : reader->isWriterAlive();
   }
 
   uint32_t publisher_deadline_missed_count()
   {
-    return pub_ptr == nullptr ? 0 : pub_ptr->getDeadlineMissedCount();
+    rtps::Writer *const writer = pub_ptr;
+    return writer == nullptr ? 0 : writer->getDeadlineMissedCount();
   }
 
   uint32_t publisher_lifespan_drop_count()
   {
-    return pub_ptr == nullptr ? 0 : pub_ptr->getLifespanDropCount();
+    rtps::Writer *const writer = pub_ptr;
+    return writer == nullptr ? 0 : writer->getLifespanDropCount();
   }
 
   uint32_t publisher_publish_attempt_count()
   {
-    return pub_ptr == nullptr ? 0 : pub_ptr->getPublishAttemptCount();
+    rtps::Writer *const writer = pub_ptr;
+    return writer == nullptr ? 0 : writer->getPublishAttemptCount();
   }
 
   uint32_t publisher_publish_accept_count()
   {
-    return pub_ptr == nullptr ? 0 : pub_ptr->getPublishAcceptCount();
+    rtps::Writer *const writer = pub_ptr;
+    return writer == nullptr ? 0 : writer->getPublishAcceptCount();
   }
 
   uint32_t publisher_resource_reject_count()
   {
-    return pub_ptr == nullptr ? 0 : pub_ptr->getResourceRejectCount();
+    rtps::Writer *const writer = pub_ptr;
+    return writer == nullptr ? 0 : writer->getResourceRejectCount();
   }
 
   uint32_t publisher_allocation_failure_count()
   {
-    return pub_ptr == nullptr ? 0 : pub_ptr->getAllocationFailureCount();
+    rtps::Writer *const writer = pub_ptr;
+    return writer == nullptr ? 0 : writer->getAllocationFailureCount();
   }
 
   uint32_t publisher_local_send_failure_count()
   {
-    return pub_ptr == nullptr ? 0 : pub_ptr->getLocalSendFailureCount();
+    rtps::Writer *const writer = pub_ptr;
+    return writer == nullptr ? 0 : writer->getLocalSendFailureCount();
   }
 
   uint32_t publisher_control_send_failure_count()
   {
-    return pub_ptr == nullptr ? 0 : pub_ptr->getControlSendFailureCount();
+    rtps::Writer *const writer = pub_ptr;
+    return writer == nullptr ? 0 : writer->getControlSendFailureCount();
   }
 
   uint32_t publisher_history_depth()
   {
-    return pub_ptr == nullptr ? 0 : pub_ptr->getHistoryDepth();
+    rtps::Writer *const writer = pub_ptr;
+    return writer == nullptr ? 0 : writer->getHistoryDepth();
   }
 
   uint32_t publisher_history_count()
   {
-    return pub_ptr == nullptr ? 0 : pub_ptr->getHistoryCount();
+    rtps::Writer *const writer = pub_ptr;
+    return writer == nullptr ? 0 : writer->getHistoryCount();
   }
 
   uint32_t publisher_history_bytes()
   {
-    return pub_ptr == nullptr ? 0 : pub_ptr->getHistoryBytes();
+    rtps::Writer *const writer = pub_ptr;
+    return writer == nullptr ? 0 : writer->getHistoryBytes();
   }
 
   uint32_t publisher_acknack_receive_count()
-  { return pub_ptr == nullptr ? 0 : pub_ptr->getAckNackReceiveCount(); }
+  {
+    rtps::Writer *const writer = pub_ptr;
+    return writer == nullptr ? 0 : writer->getAckNackReceiveCount();
+  }
+
   uint32_t publisher_acknack_accept_count()
-  { return pub_ptr == nullptr ? 0 : pub_ptr->getAckNackAcceptCount(); }
+  {
+    rtps::Writer *const writer = pub_ptr;
+    return writer == nullptr ? 0 : writer->getAckNackAcceptCount();
+  }
+
   uint32_t publisher_acknack_stale_drop_count()
-  { return pub_ptr == nullptr ? 0 : pub_ptr->getAckNackStaleDropCount(); }
+  {
+    rtps::Writer *const writer = pub_ptr;
+    return writer == nullptr ? 0 : writer->getAckNackStaleDropCount();
+  }
+
   uint32_t publisher_acknack_unknown_reader_drop_count()
-  { return pub_ptr == nullptr ? 0 : pub_ptr->getAckNackUnknownReaderDropCount(); }
+  {
+    rtps::Writer *const writer = pub_ptr;
+    return writer == nullptr ? 0 : writer->getAckNackUnknownReaderDropCount();
+  }
+
   uint32_t publisher_acknack_best_effort_drop_count()
-  { return pub_ptr == nullptr ? 0 : pub_ptr->getAckNackBestEffortDropCount(); }
+  {
+    rtps::Writer *const writer = pub_ptr;
+    return writer == nullptr ? 0 : writer->getAckNackBestEffortDropCount();
+  }
+
   uint32_t publisher_acknack_gap_response_count()
-  { return pub_ptr == nullptr ? 0 : pub_ptr->getAckNackGapResponseCount(); }
+  {
+    rtps::Writer *const writer = pub_ptr;
+    return writer == nullptr ? 0 : writer->getAckNackGapResponseCount();
+  }
+
   uint32_t publisher_acknack_data_response_count()
-  { return pub_ptr == nullptr ? 0 : pub_ptr->getAckNackDataResponseCount(); }
+  {
+    rtps::Writer *const writer = pub_ptr;
+    return writer == nullptr ? 0 : writer->getAckNackDataResponseCount();
+  }
+
   uint32_t publisher_acknack_deferred_response_count()
-  { return pub_ptr == nullptr ? 0 : pub_ptr->getAckNackDeferredResponseCount(); }
+  {
+    rtps::Writer *const writer = pub_ptr;
+    return writer == nullptr ? 0 : writer->getAckNackDeferredResponseCount();
+  }
 
   bool publisher_set_transmission_held(bool held)
   {
-    if (pub_ptr == nullptr) return false;
-    pub_ptr->setTransmissionHeld(held);
+    rtps::Writer *const writer = pub_ptr;
+    if (writer == nullptr) return false;
+    writer->setTransmissionHeld(held);
     return true;
   }
 
   uint32_t subscriber_deadline_missed_count()
   {
-    return sub_ptr == nullptr ? 0 : sub_ptr->getDeadlineMissedCount();
+    rtps::Reader *const reader = sub_ptr;
+    return reader == nullptr ? 0 : reader->getDeadlineMissedCount();
   }
 
   uint32_t subscriber_received_count()
   {
-    return sub_ptr == nullptr ? 0 : sub_ptr->getReceivedCount();
+    rtps::Reader *const reader = sub_ptr;
+    return reader == nullptr ? 0 : reader->getReceivedCount();
   }
 
   uint32_t subscriber_accepted_before_match_count()
   {
-    return sub_ptr == nullptr ? 0 : sub_ptr->getAcceptedBeforeMatchCount();
+    rtps::Reader *const reader = sub_ptr;
+    return reader == nullptr ? 0 : reader->getAcceptedBeforeMatchCount();
   }
 
   uint32_t subscriber_out_of_order_drop_count()
   {
-    return sub_ptr == nullptr ? 0 : sub_ptr->getOutOfOrderDropCount();
+    rtps::Reader *const reader = sub_ptr;
+    return reader == nullptr ? 0 : reader->getOutOfOrderDropCount();
   }
 
   uint32_t subscriber_unmatched_writer_drop_count()
   {
-    return sub_ptr == nullptr ? 0 : sub_ptr->getUnmatchedWriterDropCount();
+    rtps::Reader *const reader = sub_ptr;
+    return reader == nullptr ? 0 : reader->getUnmatchedWriterDropCount();
   }
 
   uint32_t subscriber_unsupported_payload_drop_count()
   {
-    return sub_ptr == nullptr
+    rtps::Reader *const reader = sub_ptr;
+    return reader == nullptr
                ? 0
-               : sub_ptr->getUnsupportedPayloadDropCount();
+               : reader->getUnsupportedPayloadDropCount();
   }
 
   uint32_t subscriber_gap_received_count()
   {
-    return sub_ptr == nullptr ? 0 : sub_ptr->getGapReceivedCount();
+    rtps::Reader *const reader = sub_ptr;
+    return reader == nullptr ? 0 : reader->getGapReceivedCount();
   }
 
   uint32_t subscriber_control_send_failure_count()
   {
-    return sub_ptr == nullptr ? 0 : sub_ptr->getControlSendFailureCount();
+    rtps::Reader *const reader = sub_ptr;
+    return reader == nullptr ? 0 : reader->getControlSendFailureCount();
   }
 
   uint32_t subscriber_liveliness_lost_count()
   {
-    return sub_ptr == nullptr ? 0 : sub_ptr->getLivelinessLostCount();
+    rtps::Reader *const reader = sub_ptr;
+    return reader == nullptr ? 0 : reader->getLivelinessLostCount();
   }
 
   uint32_t subscriber_liveliness_recovered_count()
   {
-    return sub_ptr == nullptr ? 0 : sub_ptr->getLivelinessRecoveredCount();
+    rtps::Reader *const reader = sub_ptr;
+    return reader == nullptr ? 0 : reader->getLivelinessRecoveredCount();
   }
 
   void subscriber_check_liveliness()
   {
-    if (sub_ptr != nullptr) {
-      sub_ptr->checkLiveliness();
+    rtps::Reader *const reader = sub_ptr;
+    if (reader != nullptr) {
+      reader->checkLiveliness();
     }
   }
 
   bool register_publisher_deadline_missed_callback(void (*cb)(void *),
                                                     void *arg)
   {
-    if (pub_ptr == nullptr) return false;
-    pub_ptr->setDeadlineMissedCallback(cb, arg);
+    rtps::Writer *const writer = pub_ptr;
+    if (writer == nullptr) return false;
+    writer->setDeadlineMissedCallback(cb, arg);
     return true;
   }
 
   bool register_subscriber_deadline_missed_callback(void (*cb)(void *),
                                                      void *arg)
   {
-    if (sub_ptr == nullptr) return false;
-    sub_ptr->setDeadlineMissedCallback(cb, arg);
+    rtps::Reader *const reader = sub_ptr;
+    if (reader == nullptr) return false;
+    reader->setDeadlineMissedCallback(cb, arg);
     return true;
   }
 
   bool register_subscriber_liveliness_lost_callback(void (*cb)(void *),
                                                      void *arg)
   {
-    if (sub_ptr == nullptr) return false;
-    sub_ptr->setLivelinessLostCallback(cb, arg);
+    rtps::Reader *const reader = sub_ptr;
+    if (reader == nullptr) return false;
+    reader->setLivelinessLostCallback(cb, arg);
     return true;
   }
 
   bool register_subscriber_liveliness_recovered_callback(void (*cb)(void *),
                                                           void *arg)
   {
-    if (sub_ptr == nullptr) return false;
-    sub_ptr->setLivelinessRecoveredCallback(cb, arg);
+    rtps::Reader *const reader = sub_ptr;
+    if (reader == nullptr) return false;
+    reader->setLivelinessRecoveredCallback(cb, arg);
     return true;
   }
 

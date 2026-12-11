@@ -127,12 +127,12 @@ struct QoSProfile {
 
     // Construct from a history depth while preserving every other project
     // default. A depth-only spelling must not silently change Reliability or
-    // Durability.
+    // Durability. A negative depth becomes 0, which validation rejects.
     explicit QoSProfile(int history_depth)
         : reliability(rtps::ReliabilityKind_t::RELIABLE),
           durability(rtps::DurabilityKind_t::VOLATILE),
           history(HistoryKind::KEEP_LAST),
-          depth(history_depth),
+          depth(history_depth > 0 ? static_cast<uint32_t>(history_depth) : 0U),
           deadline(Duration::infinite()),
           lifespan(Duration::infinite()),
           liveliness_lease_duration(Duration::infinite()),
