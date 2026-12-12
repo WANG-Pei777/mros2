@@ -163,7 +163,12 @@ namespace mros2
     {
       osDelay(100);
     }
-    domain.completeInit();
+    // A failed start leaves no RTPS task running, so nothing would ever be
+    // discovered or sent.
+    if (!domain.completeInit())
+    {
+      handle_fatal_error(ErrorCode::RESOURCE_EXHAUSTED, "Domain::completeInit");
+    }
     MROS2_DEBUG("[MROS2LIB] Initializing Domain complete");
 
     while (!subMatched && !pubMatched)
